@@ -19,7 +19,14 @@ import {
 } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { INITIAL_PURCHASE_ORDERS, DEFAULT_EXPENSE_ACCOUNTS } from '../config/defaultData';
+import { DEFAULT_VENDORS } from '../config/defaultVendors';
 import { useAuth } from './AuthContext';
+import {
+  dispatchNewPOSubmittalNotification,
+  dispatchPOStatusNotification,
+  dispatchPOCommentNotification,
+  dispatchForwardedInvoiceNotification
+} from '../services/notificationService';
 
 const POContext = createContext(null);
 
@@ -27,6 +34,7 @@ export function POProvider({ children }) {
   const { currentUser } = useAuth();
   const [purchaseOrders, setPurchaseOrders] = useState([]);
   const [expenseAccounts, setExpenseAccounts] = useState(DEFAULT_EXPENSE_ACCOUNTS);
+  const [vendors, setVendors] = useState([]);
   const [loading, setLoading] = useState(true);
 
   // Load POs and Expense Accounts once authenticated
@@ -60,9 +68,20 @@ export function POProvider({ children }) {
         }
       });
 
+      // 3. Subscribe to Vendors Directory
+      const unsubscribeVendors = onSnapshot(collection(db, 'vendors'), (snapshot) => {
+        const list = snapshot.docs
+          .map(doc => ({ ...doc.data(), id: doc.id }))
+          .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        setVendors(list);
+      }, (error) => {
+        console.warn('Error fetching vendors:', error);
+      });
+
       return () => {
         unsubscribePOs();
         unsubscribeAccounts();
+        unsubscribeVendors();
       };
     } else {
       // Demo / LocalStorage Mode
@@ -86,6 +105,15 @@ export function POProvider({ children }) {
           setExpenseAccounts(DEFAULT_EXPENSE_ACCOUNTS);
         }
       }
+
+      const savedVendors = localStorage.getItem('wca_vendors');
+      if (savedVendors) {
+        try {
+          setVendors(JSON.parse(savedVendors));
+        } catch {
+          setVendors([]);
+        }
+      }
       setLoading(false);
     }
   }, [currentUser?.uid]);
@@ -95,6 +123,12 @@ export function POProvider({ children }) {
     setPurchaseOrders(updatedList);
     localStorage.setItem('wca_purchase_orders', JSON.stringify(updatedList));
   };
+
+  // Lookup map for fast account name resolution
+  const expenseAccountsMap = (expenseAccounts || []).reduce((acc, curr) => {
+    if (curr && curr.id) acc[curr.id] = curr;
+    return acc;
+  }, {});
 
   // Determine target PO year from explicit po_year, purchase_date, or current calendar year (rolls over Jan 1)
   const resolveTargetPOYear = (poYearOrDate) => {
@@ -141,8 +175,48 @@ export function POProvider({ children }) {
     return computeNextPOFromList(purchaseOrders, year);
   };
 
+  // Detect if a File is actually an Apple HEIC/HEIF image (even if renamed to .pdf/.jpg) and convert to JPEG
+  const normalizeReceiptFile = async (file) => {
+    if (!(file instanceof File)) return file;
+    try {
+      const slice = await file.slice(0, 16).arrayBuffer();
+      const bytes = new Uint8Array(slice);
+      const ascii = String.fromCharCode(...bytes);
+      const isHeicMagic =
+        ascii.includes('ftypheic') ||
+        ascii.includes('ftypheix') ||
+        ascii.includes('ftyphevc') ||
+        ascii.includes('ftypmif1') ||
+        ascii.includes('ftypmsf1');
+      const isHeicExtOrMime =
+        /\.(heic|heif)$/i.test(file.name || '') ||
+        /image\/(heic|heif)/i.test(file.type || '');
+
+      if (isHeicMagic || isHeicExtOrMime) {
+        const heic2anyModule = await import('heic2any');
+        const heic2any = heic2anyModule.default || heic2anyModule;
+        const converted = await heic2any({
+          blob: new Blob([file], { type: 'image/heic' }),
+          toType: 'image/jpeg',
+          quality: 0.88
+        });
+        const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+        const baseName = (file.name || 'receipt').replace(/\.(heic|heif|pdf)$/i, '');
+        const newName = `${baseName}.jpg`;
+        return new File([jpegBlob], newName, {
+          type: 'image/jpeg',
+          lastModified: Date.now()
+        });
+      }
+    } catch (err) {
+      console.warn('HEIC conversion fallback to original file:', err);
+    }
+    return file;
+  };
+
   // Upload a receipt file to Firebase Storage (or data URL in demo mode)
-  const uploadReceiptFile = async (file, poNumber) => {
+  const uploadReceiptFile = async (rawFile, poNumber) => {
+    const file = await normalizeReceiptFile(rawFile);
     if (isFirebaseConfigured && storage) {
       const sanitizedName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
       const storageRef = ref(storage, `receipts/${poNumber}/${Date.now()}_${sanitizedName}`);
@@ -228,13 +302,21 @@ export function POProvider({ children }) {
       const docRef = doc(collection(db, 'purchase_orders'));
       newPO.id = docRef.id;
       await setDoc(docRef, { ...newPO, created_at: serverTimestamp(), updated_at: serverTimestamp() });
-      return newPO;
     } else {
       newPO.id = `po_${Date.now()}`;
       const updated = [newPO, ...purchaseOrders];
       syncDemoState(updated);
-      return newPO;
     }
+
+    // Automated Email Notification to Business Office (acctspay@wcatrojans.org)
+    if (!poData.isDraft && newPO.status === 'pending_approval') {
+      dispatchNewPOSubmittalNotification({
+        po: newPO,
+        expenseAccountsMap
+      }).catch((err) => console.warn('[POContext] Email dispatch notification error:', err));
+    }
+
+    return newPO;
   };
 
   // Edit / Resubmit an existing PO
@@ -290,6 +372,15 @@ export function POProvider({ children }) {
       const updatedList = purchaseOrders.map(p => p.id === poId ? updatedPO : p);
       syncDemoState(updatedList);
     }
+
+    // Automated Email Notification to Business Office (acctspay@wcatrojans.org) on Resubmittal
+    if (!poData.isDraft && updatedPO.status === 'pending_approval') {
+      dispatchNewPOSubmittalNotification({
+        po: updatedPO,
+        expenseAccountsMap
+      }).catch((err) => console.warn('[POContext] Email dispatch notification error on update:', err));
+    }
+
     return updatedPO;
   };
 
@@ -370,6 +461,14 @@ export function POProvider({ children }) {
       const updatedList = purchaseOrders.map(p => p.id === poId ? { ...p, ...updatedData } : p);
       syncDemoState(updatedList);
     }
+
+    // Fire-and-forget email alert to submitter when PO is approved
+    dispatchPOStatusNotification({
+      po: existing,
+      statusType: 'approved',
+      reasonOrNotes: approvalNotes || 'Approved by Business Office.',
+      reviewerName: currentUser?.displayName || currentUser?.email || 'WCA Business Office'
+    }).catch((err) => console.warn('Approval notification warning:', err));
   };
 
   // Accountant Action: Reject
@@ -408,6 +507,186 @@ export function POProvider({ children }) {
       const updatedList = purchaseOrders.map(p => p.id === poId ? { ...p, ...updatedData } : p);
       syncDemoState(updatedList);
     }
+
+    // Fire-and-forget email alert to submitter when PO is tagged "Needs Revision"
+    dispatchPOStatusNotification({
+      po: existing,
+      statusType: 'rejected',
+      reasonOrNotes: rejectionReason,
+      reviewerName: currentUser?.displayName || currentUser?.email || 'WCA Business Office'
+    }).catch((err) => console.warn('Revision notification warning:', err));
+  };
+
+  // Two-Way Discussion Comment (can be posted by either PO submitter or Business Office)
+  const addPOComment = async (poId, message) => {
+    const cleanText = String(message || '').trim();
+    if (!cleanText) throw new Error('Comment cannot be empty.');
+    const now = new Date().toISOString();
+    const existing = purchaseOrders.find((p) => p.id === poId);
+    if (!existing) throw new Error('Purchase Order not found.');
+
+    const authorName = currentUser?.displayName || currentUser?.email || 'WCA Staff';
+    const authorEmail = currentUser?.email || 'staff@wcatrojans.org';
+    const authorRole = currentUser?.role || 'employee';
+
+    const newComment = {
+      id: `cmt_${Date.now()}`,
+      timestamp: now,
+      author_name: authorName,
+      author_email: authorEmail,
+      author_role: authorRole,
+      message: cleanText
+    };
+
+    const updatedComments = [...(existing.comments || []), newComment];
+    const updatedAuditLogs = [
+      ...(existing.audit_logs || []),
+      {
+        id: `log_${Date.now()}`,
+        timestamp: now,
+        actor_name: authorName,
+        actor_email: authorEmail,
+        actor_role: authorRole,
+        action: 'COMMENT',
+        details: `Comment posted: "${cleanText.length > 100 ? cleanText.slice(0, 100) + '...' : cleanText}"`
+      }
+    ];
+
+    if (isFirebaseConfigured && db) {
+      await updateDoc(doc(db, 'purchase_orders', poId), {
+        comments: updatedComments,
+        audit_logs: updatedAuditLogs,
+        updated_at: serverTimestamp()
+      });
+    } else {
+      const updatedList = purchaseOrders.map((p) =>
+        p.id === poId
+          ? { ...p, comments: updatedComments, audit_logs: updatedAuditLogs, updated_at: now }
+          : p
+      );
+      syncDemoState(updatedList);
+    }
+
+    // Fire-and-forget email notification to the other party
+    dispatchPOCommentNotification({
+      po: existing,
+      commentText: cleanText,
+      authorName,
+      authorEmail,
+      authorRole
+    }).catch((err) => console.warn('Comment notification warning:', err));
+
+    return newComment;
+  };
+
+  // Business Office Action: Scan/Upload Invoice & Forward as a pre-filled PO for Staff Coding
+  const forwardScannedInvoiceAsPO = async (invoicePayload, invoiceFile = null) => {
+    const now = new Date().toISOString();
+    const targetYear = resolveTargetPOYear(invoicePayload.invoice_date || now);
+    const poNumber = await generateNextPONumber(targetYear);
+    const poId = `po_${Date.now()}`;
+
+    const uploadedReceipts = [];
+    if (invoiceFile instanceof File) {
+      const meta = await uploadReceiptFile(invoiceFile, poNumber);
+      uploadedReceipts.push(meta);
+    }
+
+    const totalNum = Number(invoicePayload.total_amount) || 0;
+    const rawItems = Array.isArray(invoicePayload.line_items) && invoicePayload.line_items.length > 0
+      ? invoicePayload.line_items
+      : [
+          {
+            id: `item_${Date.now()}`,
+            description: invoicePayload.notes_summary || `Invoice #${invoicePayload.invoice_number || 'N/A'}`,
+            qty: 1,
+            amount: totalNum
+          }
+        ];
+
+    const computedItems = rawItems.map((it, idx) => {
+      const amt = Number(it.amount) || 0;
+      const qty = Number(it.qty) || 1;
+      return {
+        id: it.id || `item_${idx + 1}`,
+        account_id: '',
+        vendor: (invoicePayload.vendor_name || '').trim(),
+        description: String(it.description || 'Invoice Item').trim(),
+        qty,
+        unit_price: qty > 0 ? amt / qty : amt,
+        amount: amt,
+        shipping_handling: idx === 0 ? Number(invoicePayload.shipping_handling_amount) || 0 : 0,
+        tax: idx === 0 ? Number(invoicePayload.tax_amount) || 0 : 0,
+        total:
+          amt +
+          (idx === 0 ? (Number(invoicePayload.shipping_handling_amount) || 0) + (Number(invoicePayload.tax_amount) || 0) : 0)
+      };
+    });
+
+    const newPO = {
+      id: poId,
+      po_number: poNumber,
+      po_year: targetYear,
+      po_type: 'standard',
+      workflow_type: 'invoice_intake',
+      created_by: currentUser?.uid || 'business_office',
+      employee_name: invoicePayload.assignee_name || invoicePayload.assignee_email || 'Staff Member',
+      employee_email: String(invoicePayload.assignee_email || '').trim().toLowerCase(),
+      forwarded_by: currentUser?.email || 'acctspay@wcatrojans.org',
+      forwarded_at: now,
+      vendor_name: String(invoicePayload.vendor_name || 'Vendor').trim(),
+      vendor_address: String(invoicePayload.vendor_address || '').trim(),
+      invoice_number: String(invoicePayload.invoice_number || '').trim(),
+      invoice_date: invoicePayload.invoice_date || now.slice(0, 10),
+      due_date: invoicePayload.due_date || '',
+      customer_account_number: String(invoicePayload.customer_account_number || '').trim(),
+      purchase_date: invoicePayload.invoice_date || now.slice(0, 10),
+      department_account_id: '',
+      account_ids: [],
+      school_purpose: String(invoicePayload.intake_notes || invoicePayload.notes_summary || '').trim(),
+      intake_notes: String(invoicePayload.intake_notes || '').trim(),
+      items: computedItems,
+      subtotal_amount: Number(invoicePayload.subtotal_amount) || totalNum,
+      shipping_handling_amount: Number(invoicePayload.shipping_handling_amount) || 0,
+      tax_amount: Number(invoicePayload.tax_amount) || 0,
+      total_amount: totalNum,
+      receipt_urls: uploadedReceipts,
+      status: 'needs_coding',
+      created_at: now,
+      updated_at: now,
+      audit_logs: [
+        {
+          id: `log_${Date.now()}`,
+          timestamp: now,
+          actor_name: currentUser?.displayName || 'Business Office',
+          actor_email: currentUser?.email || 'acctspay@wcatrojans.org',
+          actor_role: currentUser?.role || 'accountant',
+          action: 'INVOICE_FORWARDED',
+          details: `Scanned Invoice #${invoicePayload.invoice_number || 'N/A'} ($${totalNum.toFixed(2)}) forwarded to ${invoicePayload.assignee_name || invoicePayload.assignee_email} for GL account coding.${invoicePayload.intake_notes ? ` Notes: ${invoicePayload.intake_notes}` : ''}`
+        }
+      ]
+    };
+
+    if (isFirebaseConfigured && db) {
+      await setDoc(doc(db, 'purchase_orders', poId), {
+        ...newPO,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp()
+      });
+    } else {
+      const updatedList = [newPO, ...purchaseOrders];
+      syncDemoState(updatedList);
+    }
+
+    dispatchForwardedInvoiceNotification({
+      po: newPO,
+      assigneeName: newPO.employee_name,
+      assigneeEmail: newPO.employee_email,
+      senderName: currentUser?.displayName || currentUser?.email || 'WCA Business Office',
+      notes: newPO.intake_notes
+    }).catch((err) => console.warn('Forwarded invoice email warning:', err));
+
+    return newPO;
   };
 
   // Accountant Action: Mark as Paid / Reimbursed
@@ -601,6 +880,122 @@ export function POProvider({ children }) {
     }
   };
 
+  // Lookup map (lowercase vendor name -> vendor object)
+  const vendorsMap = (vendors || []).reduce((acc, v) => {
+    if (v && v.name) {
+      acc[v.name.trim().toLowerCase()] = v;
+    }
+    return acc;
+  }, {});
+
+  // Normalize vendor document ID from vendor name
+  const normalizeVendorId = (name = '') => {
+    const slug = String(name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return slug || `vendor_${Date.now()}`;
+  };
+
+  // Add or Update a Vendor in Firestore (or localStorage)
+  const saveVendor = async (vendorData) => {
+    const cleanName = String(vendorData?.name || '').trim();
+    if (!cleanName) throw new Error('Vendor name is required.');
+
+    const id = vendorData.id || normalizeVendorId(cleanName);
+    const payload = {
+      id,
+      name: cleanName,
+      address: String(vendorData.address || '').trim(),
+      phone: String(vendorData.phone || '').trim(),
+      email: String(vendorData.email || '').trim(),
+      notes: String(vendorData.notes || '').trim(),
+      updated_by: currentUser?.email || 'staff@wcatrojans.org'
+    };
+
+    // Optimistic state update
+    setVendors((prev) => {
+      const idx = prev.findIndex((v) => v.id === id || v.name.toLowerCase() === cleanName.toLowerCase());
+      let next;
+      if (idx >= 0) {
+        next = [...prev];
+        next[idx] = { ...next[idx], ...payload };
+      } else {
+        next = [...prev, payload];
+      }
+      next.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+      if (!isFirebaseConfigured || !db) {
+        localStorage.setItem('wca_vendors', JSON.stringify(next));
+      }
+      return next;
+    });
+
+    if (isFirebaseConfigured && db) {
+      await setDoc(
+        doc(db, 'vendors', id),
+        {
+          ...payload,
+          updated_at: serverTimestamp()
+        },
+        { merge: true }
+      );
+    }
+    return payload;
+  };
+
+  // Delete a Vendor from Firestore
+  const deleteVendor = async (vendorId) => {
+    if (!vendorId) return;
+    setVendors((prev) => {
+      const next = prev.filter((v) => v.id !== vendorId);
+      if (!isFirebaseConfigured || !db) {
+        localStorage.setItem('wca_vendors', JSON.stringify(next));
+      }
+      return next;
+    });
+
+    if (isFirebaseConfigured && db) {
+      await deleteDoc(doc(db, 'vendors', vendorId));
+    }
+  };
+
+  // Seed default vendors + any vendors already used on historical POs (without overwriting existing addresses)
+  const seedDefaultAndHistoricalVendors = async () => {
+    const existingByLower = new Map(
+      (vendors || []).map((v) => [v.name.trim().toLowerCase(), v])
+    );
+
+    const candidateNames = new Set(DEFAULT_VENDORS);
+    (purchaseOrders || []).forEach((po) => {
+      if (po.vendor_name && po.vendor_name.trim() && po.vendor_name.trim() !== 'Draft Vendor') {
+        candidateNames.add(po.vendor_name.trim());
+      }
+      (po.items || []).forEach((it) => {
+        if (it.vendor && it.vendor.trim()) {
+          candidateNames.add(it.vendor.trim());
+        }
+      });
+    });
+
+    let addedCount = 0;
+    for (const rawName of candidateNames) {
+      const key = rawName.trim().toLowerCase();
+      if (!existingByLower.has(key)) {
+        // Also check if any historical PO for this vendor had an address
+        const matchingPO = (purchaseOrders || []).find(
+          (p) => (p.vendor_name || '').trim().toLowerCase() === key && p.vendor_address
+        );
+        await saveVendor({
+          name: rawName.trim(),
+          address: matchingPO?.vendor_address || ''
+        });
+        addedCount++;
+      }
+    }
+    return addedCount;
+  };
+
   // Compute the Expense Accounts a given user is allowed to see
   const getVisibleAccountsForUser = (targetUser = currentUser) => {
     if (!targetUser) return [];
@@ -653,12 +1048,6 @@ export function POProvider({ children }) {
       syncDemoState(updatedList);
     }
   };
-
-  // Lookup map for fast account name resolution
-  const expenseAccountsMap = expenseAccounts.reduce((acc, curr) => {
-    acc[curr.id] = curr;
-    return acc;
-  }, {});
 
   // Fiscal Year Window (June 1 – May 31, automatically resets every June 1)
   const getFiscalYearInfo = (referenceDate = new Date()) => {
@@ -828,11 +1217,18 @@ export function POProvider({ children }) {
     markPurchaseOrderPaid,
     markPurchaseOrderReceived,
     deletePurchaseOrder,
+    addPOComment,
+    forwardScannedInvoiceAsPO,
     uploadReceiptFile,
     saveExpenseAccount,
     deleteExpenseAccount,
     importExpenseAccounts,
-    seedDefaultAccounts
+    seedDefaultAccounts,
+    vendors,
+    vendorsMap,
+    saveVendor,
+    deleteVendor,
+    seedDefaultAndHistoricalVendors
   };
 
   return <POContext.Provider value={value}>{children}</POContext.Provider>;
