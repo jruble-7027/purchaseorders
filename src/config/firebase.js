@@ -1,4 +1,5 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
@@ -29,6 +30,17 @@ let googleProvider = null;
 if (isFirebaseConfigured) {
   try {
     app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
+    if (typeof window !== 'undefined' && window.location.hostname === 'localhost') {
+      self.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
+    }
+    const recaptchaSiteKey =
+      import.meta.env.VITE_RECAPTCHA_V3_SITE_KEY || '6LenlUQuAAAAAFpUR7VQedC4rStLWuFCr0y2jpJ9';
+    if (recaptchaSiteKey) {
+      initializeAppCheck(app, {
+        provider: new ReCaptchaEnterpriseProvider(recaptchaSiteKey),
+        isTokenAutoRefreshEnabled: true
+      });
+    }
     auth = getAuth(app);
     db = getFirestore(app);
     storage = getStorage(app);
@@ -52,4 +64,4 @@ export function isDomainAllowed(email) {
   return ALLOWED_DOMAINS.includes(domain);
 }
 
-export { app, auth, db, storage, googleProvider, signInWithPopup, signOut };
+export { app, auth, db, storage, googleProvider, signInWithPopup, signOut, firebaseConfig };
