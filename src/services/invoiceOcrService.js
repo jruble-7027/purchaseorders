@@ -1,11 +1,25 @@
 import { app, isFirebaseConfigured, firebaseConfig } from '../config/firebase';
 import { getAI, getGenerativeModel, GoogleAIBackend, Schema } from 'firebase/ai';
 
-const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 const INVOICE_OCR_PROMPT = `You are an expert school Business Office Accounts Payable assistant.
 Analyze the attached invoice or receipt document (PDF or image) and extract the key billing fields accurately.
-Return ONLY valid JSON matching the requested schema.
+Return ONLY valid JSON with these exact keys:
+{
+  "vendor_name": string,
+  "vendor_address": string,
+  "invoice_number": string,
+  "customer_account_number": string,
+  "invoice_date": "YYYY-MM-DD",
+  "due_date": "YYYY-MM-DD",
+  "subtotal_amount": number,
+  "tax_amount": number,
+  "shipping_handling_amount": number,
+  "total_amount": number,
+  "notes_summary": string,
+  "line_items": [{ "description": string, "qty": number, "amount": number }]
+}
 For dates, always format as YYYY-MM-DD (if year is 2 digits, assume 20xx; if missing, leave empty string).
 For amounts, return plain numbers without currency symbols or commas (e.g. 4564.12).
 For vendor_name, return the clean business/vendor name (e.g. "Turnitin, LLC" or "Smarter Systems").
@@ -77,8 +91,8 @@ function normalizeOcrResult(raw = {}) {
 }
 
 /**
- * Extracts invoice fields using Firebase AI Logic (Gemini 2.5 Flash Multimodal)
- * with optional direct Gemini API key fallback if configured in localStorage.
+ * Extracts invoice fields using Gemini 3.5 Flash Lite Multimodal REST API
+ * (with automatic fallback to Firebase AI Logic if needed).
  */
 export async function extractInvoiceFieldsWithGemini(file) {
   if (!file) throw new Error('No file provided for OCR.');
@@ -93,7 +107,52 @@ export async function extractInvoiceFieldsWithGemini(file) {
 
   const base64Data = await fileToBase64(file);
 
-  // 1. Primary path: Firebase AI Logic (GoogleAIBackend)
+  // 1. Primary path: Direct Gemini REST API using custom key or dedicated VITE_GEMINI_API_KEY
+  const candidateKeys = [
+    localStorage.getItem('wca_gemini_api_key'),
+    import.meta.env.VITE_GEMINI_API_KEY,
+    import.meta.env.VITE_FIREBASE_API_KEY,
+    firebaseConfig?.apiKey
+  ].filter(Boolean);
+
+  let lastError = null;
+  for (const apiKey of candidateKeys) {
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: INVOICE_OCR_PROMPT },
+                { inline_data: { mime_type: supportedMime, data: base64Data } }
+              ]
+            }
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json'
+          }
+        })
+      });
+
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        lastError = new Error(`Gemini API (${resp.status}): ${errBody.slice(0, 180)}`);
+        continue;
+      }
+
+      const json = await resp.json();
+      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+      const parsed = JSON.parse(rawText);
+      return normalizeOcrResult(parsed);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  // 2. Secondary fallback: Firebase AI Logic (GoogleAIBackend)
   if (isFirebaseConfigured && app) {
     try {
       const ai = getAI(app, { backend: new GoogleAIBackend() });
@@ -146,46 +205,10 @@ export async function extractInvoiceFieldsWithGemini(file) {
       const parsed = JSON.parse(text);
       return normalizeOcrResult(parsed);
     } catch (aiErr) {
-      console.warn('[InvoiceOCR] Firebase AI Logic call failed, falling back to direct Gemini API:', aiErr);
+      console.warn('[InvoiceOCR] Firebase AI Logic call failed:', aiErr);
+      lastError = lastError || aiErr;
     }
   }
 
-  // 2. Fallback path: Direct Gemini REST API (uses custom key or project API key)
-  const apiKey =
-    localStorage.getItem('wca_gemini_api_key') ||
-    import.meta.env.VITE_GEMINI_API_KEY ||
-    import.meta.env.VITE_FIREBASE_API_KEY ||
-    firebaseConfig?.apiKey;
-  if (!apiKey) {
-    throw new Error('Firebase AI Logic is not configured in Demo Mode. Please enter invoice details manually.');
-  }
-
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            { text: INVOICE_OCR_PROMPT },
-            { inline_data: { mime_type: supportedMime, data: base64Data } }
-          ]
-        }
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json'
-      }
-    })
-  });
-
-  if (!resp.ok) {
-    const errBody = await resp.text();
-    throw new Error(`Gemini API error (${resp.status}): ${errBody.slice(0, 200)}`);
-  }
-
-  const json = await resp.json();
-  const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-  const parsed = JSON.parse(rawText);
-  return normalizeOcrResult(parsed);
+  throw lastError || new Error('Could not parse invoice automatically. Please enter fields manually.');
 }
